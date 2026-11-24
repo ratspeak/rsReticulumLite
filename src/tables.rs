@@ -220,8 +220,6 @@ pub struct PathEntry {
     pub packet_hash: Hash32,
     pub random_hash: [u8; RANDOM_HASH_LENGTH],
     pub public_key: [u8; PUBLIC_KEY_LENGTH],
-    /// Cost authenticated by the destination's latest accepted stamped announce.
-    pub lr_cost_fp: Option<u16>,
     /// Low-priority path learned from unsolicited bulk-interface traffic.
     /// For a new destination, eviction prefers bulk entries; a bulk newcomer
     /// cannot evict a non-bulk path. Existing-destination updates are separate.
@@ -254,6 +252,9 @@ pub struct PathTable<const N: usize> {
     /// Placement-only bookkeeping. Do not reset while owner-held tokens exist.
     #[doc(hidden)]
     pub generations: [u64; N],
+    /// A compact cost slot beside each path. Zero means no advertised cost.
+    #[doc(hidden)]
+    pub link_costs: [u16; N],
     #[doc(hidden)]
     pub last_generation: u64,
 }
@@ -262,12 +263,14 @@ impl<const N: usize> PathTable<N> {
     /// Clear entries in their final storage, without a capacity-sized temporary.
     pub fn clear(&mut self) {
         self.entries.fill(None);
+        self.link_costs.fill(0);
     }
 
     pub const fn new() -> Self {
         Self {
             entries: [None; N],
             generations: [0; N],
+            link_costs: [0; N],
             last_generation: 0,
         }
     }
@@ -318,6 +321,19 @@ impl<const N: usize> PathTable<N> {
     pub fn get_live(&self, destination_hash: &Hash16, now_ms: u64) -> Option<&PathEntry> {
         self.get(destination_hash)
             .and_then(|entry| entry.is_live(now_ms).then_some(entry))
+    }
+
+    /// The latest accepted stamp's Link cost, if the route is live.
+    pub fn link_cost_fp(&self, destination_hash: &Hash16, now_ms: u64) -> Option<u16> {
+        self.entries
+            .iter()
+            .zip(self.link_costs.iter().copied())
+            .find_map(|(entry, cost)| {
+                entry.as_ref().filter(|entry| {
+                    &entry.destination_hash == destination_hash && entry.is_live(now_ms)
+                })?;
+                cost.checked_sub(1)
+            })
     }
 
     /// Renew a route on proof of destination liveness, like Python `mark_path_responsive`
@@ -420,6 +436,16 @@ impl<const N: usize> PathTable<N> {
     /// an unresponsive route with the same emission, which is not rebroadcast
     /// (Transport.py).
     pub fn upsert(&mut self, entry: PathEntry, now_ms: u64) -> PathInsert {
+        self.upsert_with_link_cost(entry, now_ms, None)
+    }
+
+    pub(crate) fn upsert_with_link_cost(
+        &mut self,
+        entry: PathEntry,
+        now_ms: u64,
+        cost: Option<u16>,
+    ) -> PathInsert {
+        let cost = cost.map_or(0, |value| value.saturating_add(1));
         self.expire(now_ms);
         if let Some(idx) = self
             .entries
@@ -452,7 +478,7 @@ impl<const N: usize> PathTable<N> {
                     PathInsert::TableOnly,
                 )
             };
-            return if should_replace && self.replace_entry(idx, entry) {
+            return if should_replace && self.replace_entry(idx, entry, cost) {
                 outcome
             } else {
                 PathInsert::Refused
@@ -464,12 +490,12 @@ impl<const N: usize> PathTable<N> {
                 class_victim(&self.entries, entry.bulk, |e| e.bulk, PathEntry::live_until)
             });
         match replacement {
-            Some(idx) if self.replace_entry(idx, entry) => PathInsert::Updated,
+            Some(idx) if self.replace_entry(idx, entry, cost) => PathInsert::Updated,
             _ => PathInsert::Refused,
         }
     }
 
-    fn replace_entry(&mut self, idx: usize, entry: PathEntry) -> bool {
+    fn replace_entry(&mut self, idx: usize, entry: PathEntry, cost: u16) -> bool {
         // A fresh announce over the same live route does not invalidate queued bytes.
         // Removal/expiry clears the slot first, so a later relearn still mints a new owner.
         if self.entries[idx].is_some_and(|old| {
@@ -479,12 +505,14 @@ impl<const N: usize> PathTable<N> {
                 && old.hops == entry.hops
         }) {
             self.entries[idx] = Some(entry);
+            self.link_costs[idx] = cost;
             return true;
         }
         let Some(generation) = self.next_generation() else {
             return false;
         };
         self.entries[idx] = Some(entry);
+        self.link_costs[idx] = cost;
         self.generations[idx] = generation;
         self.last_generation = generation;
         true
@@ -1463,7 +1491,6 @@ mod tests {
             packet_hash: hash(destination),
             random_hash: [destination; RANDOM_HASH_LENGTH],
             public_key: [destination; PUBLIC_KEY_LENGTH],
-            lr_cost_fp: None,
             bulk: false,
             unresponsive: false,
         }

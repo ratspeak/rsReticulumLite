@@ -607,11 +607,11 @@ mod tests {
     fn profile_table_sizes_are_pinned() {
         assert_eq!(
             core::mem::size_of::<KnownDestinations<KNOWN_DESTINATIONS_MICRO>>(),
-            5_640
+            5_768
         );
         assert_eq!(
             core::mem::size_of::<KnownDestinations<KNOWN_DESTINATIONS_SMALL>>(),
-            11_272
+            11_528
         );
     }
 }

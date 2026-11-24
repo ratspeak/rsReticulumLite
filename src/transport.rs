@@ -772,9 +772,10 @@ impl<
 
     /// The link cost from a live route, or a retained delivery announce when routing is cold.
     pub fn link_request_cost_fp(&self, destination: &Hash16, now_ms: u64) -> Option<u16> {
-        let announced = match self.path(destination, now_ms) {
-            Some(path) => path.lr_cost_fp,
-            None => self.known_destination_link_cost_fp(destination),
+        let announced = if self.has_path(destination, now_ms) {
+            self.paths.link_cost_fp(destination, now_ms)
+        } else {
+            self.known_destination_link_cost_fp(destination)
         };
         self.config.stamp_policy.link_request_cost_fp(announced)
     }
@@ -1891,12 +1892,13 @@ impl<
             packet_hash,
             random_hash: announce.random_hash,
             public_key: announce.public_key,
-            lr_cost_fp: stamp.lr_cost_fp,
             bulk,
             unresponsive: false,
         };
 
-        let inserted = self.paths.upsert(path_entry, now_ms);
+        let inserted = self
+            .paths
+            .upsert_with_link_cost(path_entry, now_ms, stamp.lr_cost_fp);
         let learned = inserted != PathInsert::Refused;
         if bulk && new_destination {
             if let Some(router) = self.interfaces.router_mut() {
@@ -5564,8 +5566,8 @@ mod tests {
         // Cardputer budget (no PSRAM, ~55 KB free heap): the MICRO node must stay <= 32 KB so
         // cap drift can't silently blow the internal-heap allocation.
         let micro = core::mem::size_of::<MicroNode>();
-        // 33,408 since pending local path requests keep their requester, not a time.
-        assert_eq!(micro, 33_408, "MicroNode layout changed unexpectedly");
+        // Two compact policy arrays add 224 bytes to the MICRO profile.
+        assert_eq!(micro, 33_632, "MicroNode layout changed unexpectedly");
         assert!(micro <= 33 * 1024, "MicroNode grew to {micro} B (> 33 KB)");
         std::println!(
             "MicroNode={micro} SmallNode={} Esp32PsramNode={} OutboundFrame={} OutboundLifetime={} token={}",
@@ -6652,17 +6654,17 @@ mod tests {
 
     #[test]
     fn endpoint_layout_and_transit_key_storage_remain_bounded() {
-        assert_eq!(core::mem::size_of::<MicroNode>(), 33408);
-        assert_eq!(core::mem::size_of::<SmallNode>(), 219672);
+        assert_eq!(core::mem::size_of::<MicroNode>(), 33632);
+        assert_eq!(core::mem::size_of::<SmallNode>(), 220440);
         assert_eq!(core::mem::size_of::<LinkEntry>(), 88);
         type ConstrainedRouter = LiteNode<16, 64, 16, 8, 4, 16, 8, 0, 4, Router>;
         type PsramRouter = LiteNode<128, 512, 32, 32, 16, 64, 16, 0, 16, Router>;
         if cfg!(target_pointer_width = "64") {
-            assert_eq!(core::mem::size_of::<ConstrainedRouter>(), 39936);
-            assert_eq!(core::mem::size_of::<PsramRouter>(), 106712);
+            assert_eq!(core::mem::size_of::<ConstrainedRouter>(), 39968);
+            assert_eq!(core::mem::size_of::<PsramRouter>(), 106968);
         } else if cfg!(target_pointer_width = "32") {
-            assert_eq!(core::mem::size_of::<ConstrainedRouter>(), 39560);
-            assert_eq!(core::mem::size_of::<PsramRouter>(), 106048);
+            assert_eq!(core::mem::size_of::<ConstrainedRouter>(), 39592);
+            assert_eq!(core::mem::size_of::<PsramRouter>(), 106304);
         }
     }
 
