@@ -770,6 +770,15 @@ impl<
         self.known_destinations.link_cost_fp(destination_hash)
     }
 
+    /// The link cost from a live route, or a retained delivery announce when routing is cold.
+    pub fn link_request_cost_fp(&self, destination: &Hash16, now_ms: u64) -> Option<u16> {
+        let announced = match self.path(destination, now_ms) {
+            Some(path) => path.lr_cost_fp,
+            None => self.known_destination_link_cost_fp(destination),
+        };
+        self.config.stamp_policy.link_request_cost_fp(announced)
+    }
+
     /// Check an announce's stamp extension as received on `interface_id`, against that
     /// interface's `destination_cost_fp` or the policy's; nothing is checked while
     /// `stamps_enabled` is off (Identity.py).
@@ -952,6 +961,12 @@ impl<
             let ext = stamped_path_request_ext(&stamp);
             self.send_path_request(destination_hash, tag, interface_id, Some(&ext), now_ms)?;
             return Ok(PathRequestOutcome::Queued);
+        }
+        if self
+            .pr_stamper
+            .pending_for(destination_hash, PathRequestTarget::Interface(interface_id))
+        {
+            return Ok(PathRequestOutcome::AwaitingStamp);
         }
         self.queue_path_request_stamp(
             *destination_hash,
@@ -1876,6 +1891,7 @@ impl<
             packet_hash,
             random_hash: announce.random_hash,
             public_key: announce.public_key,
+            lr_cost_fp: stamp.lr_cost_fp,
             bulk,
             unresponsive: false,
         };
@@ -3131,6 +3147,7 @@ impl<
     /// this physical interface cannot bind its replacement to old queued bytes.
     #[doc(hidden)]
     pub fn retained_outbound_retire_interface(&mut self, interface: u8) {
+        self.pr_stamper.retire_interface(interface);
         if let Some(slot) = self.interface_slot(interface) {
             self.interfaces.facts[slot].flags &= !2;
         }

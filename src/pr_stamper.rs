@@ -151,6 +151,23 @@ impl<const Q: usize, const C: usize> PathRequestStamper<Q, C> {
         !self.queue.is_empty()
     }
 
+    pub fn pending_for(&self, destination: &Hash16, target: PathRequestTarget) -> bool {
+        self.queue
+            .iter()
+            .any(|slot| &slot.job.destination_hash == destination && slot.job.target == target)
+    }
+
+    /// Work addressed to a retired interface must not be sent by its replacement.
+    pub fn retire_interface(&mut self, id: InterfaceId) {
+        for index in (0..self.queue.len()).rev() {
+            if self.queue.iter().nth(index).is_some_and(|slot| {
+                matches!(slot.job.target, PathRequestTarget::Interface(i) | PathRequestTarget::AllExcept(i) if i == id)
+            }) {
+                self.queue.remove(index);
+            }
+        }
+    }
+
     /// The job being searched, if any.
     pub fn active_job(&self) -> Option<PathRequestStampJob> {
         self.queue

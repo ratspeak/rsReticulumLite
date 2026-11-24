@@ -12,6 +12,7 @@ const BLOB_HEADER_LEN: usize = 7;
 const ENTRY_LEN_V1: usize = DESTINATION_LENGTH + PUBLIC_KEY_LENGTH + 8;
 const ENTRY_LEN: usize = ENTRY_LEN_V1 + 2;
 const NO_LR_COST: u16 = u16::MAX;
+const UNKNOWN_DELIVERY_COST: u16 = u16::MAX - 1;
 /// Recency shares one word with the link-request cost; 48 bits of milliseconds is ~8900 years.
 pub const RECENCY_MAX: u64 = (1 << 48) - 1;
 
@@ -107,6 +108,7 @@ pub enum KnownDestinationError {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KnownDestinations<const N: usize> {
     entries: [Slot; N],
+    delivery_costs: [u16; N],
     len: usize,
 }
 
@@ -114,6 +116,7 @@ impl<const N: usize> KnownDestinations<N> {
     pub const fn new() -> Self {
         Self {
             entries: [EMPTY_ENTRY; N],
+            delivery_costs: [UNKNOWN_DELIVERY_COST; N],
             len: 0,
         }
     }
@@ -155,6 +158,45 @@ impl<const N: usize> KnownDestinations<N> {
     /// (`Identity.recall_link_cost`, Identity.py).
     pub fn link_cost_fp(&self, destination_hash: &[u8; DESTINATION_LENGTH]) -> Option<u16> {
         self.peek_entry(destination_hash)?.lr_cost_fp
+    }
+
+    /// LXMF delivery policy kept for the lifetime of the corresponding key.
+    /// Zero means no stamp is needed; `u16::MAX` means an unsupported cost.
+    /// Cost lookups and changes leave key recency alone.
+    pub fn delivery_cost_fp(&self, destination_hash: &[u8; DESTINATION_LENGTH]) -> Option<u16> {
+        self.delivery_costs()
+            .find(|(destination, _)| *destination == destination_hash)
+            .map(|(_, cost)| cost)
+    }
+
+    pub fn set_delivery_cost_fp(
+        &mut self,
+        destination_hash: &[u8; DESTINATION_LENGTH],
+        cost_fp: u16,
+    ) -> bool {
+        let Some(index) = self.entries[..self.len]
+            .iter()
+            .position(|entry| &entry.destination_hash == destination_hash)
+        else {
+            return false;
+        };
+        let cost_fp = if cost_fp <= crate::stamps::STAMP_COST_CAP_FP {
+            cost_fp
+        } else {
+            u16::MAX
+        };
+        let changed = self.delivery_costs[index] != cost_fp;
+        self.delivery_costs[index] = cost_fp;
+        changed
+    }
+
+    /// Iterate known costs for the host's optional policy sidecar.
+    pub fn delivery_costs(&self) -> impl Iterator<Item = (&[u8; DESTINATION_LENGTH], u16)> {
+        self.entries[..self.len]
+            .iter()
+            .zip(self.delivery_costs.iter().copied())
+            .filter(|(_, cost)| *cost != UNKNOWN_DELIVERY_COST)
+            .map(|(entry, cost)| (&entry.destination_hash, cost))
     }
 
     pub fn recall(
@@ -239,6 +281,7 @@ impl<const N: usize> KnownDestinations<N> {
         );
         if self.len < N {
             self.entries[self.len] = entry;
+            self.delivery_costs[self.len] = UNKNOWN_DELIVERY_COST;
             self.len += 1;
         } else {
             let oldest = self.entries[..self.len]
@@ -248,6 +291,7 @@ impl<const N: usize> KnownDestinations<N> {
                 .map(|(index, _)| index)
                 .unwrap_or(0);
             self.entries[oldest] = entry;
+            self.delivery_costs[oldest] = UNKNOWN_DELIVERY_COST;
         }
         Ok(true)
     }
@@ -313,6 +357,7 @@ impl<const N: usize> KnownDestinations<N> {
         }
 
         self.entries = [EMPTY_ENTRY; N];
+        self.delivery_costs.fill(UNKNOWN_DELIVERY_COST);
         self.len = count;
         for index in 0..count {
             self.entries[index] = decode_entry(blob, entry_len, index, now)?;

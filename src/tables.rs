@@ -220,6 +220,8 @@ pub struct PathEntry {
     pub packet_hash: Hash32,
     pub random_hash: [u8; RANDOM_HASH_LENGTH],
     pub public_key: [u8; PUBLIC_KEY_LENGTH],
+    /// Cost authenticated by the destination's latest accepted stamped announce.
+    pub lr_cost_fp: Option<u16>,
     /// Low-priority path learned from unsolicited bulk-interface traffic.
     /// For a new destination, eviction prefers bulk entries; a bulk newcomer
     /// cannot evict a non-bulk path. Existing-destination updates are separate.
@@ -1461,6 +1463,7 @@ mod tests {
             packet_hash: hash(destination),
             random_hash: [destination; RANDOM_HASH_LENGTH],
             public_key: [destination; PUBLIC_KEY_LENGTH],
+            lr_cost_fp: None,
             bulk: false,
             unresponsive: false,
         }
