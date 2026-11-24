@@ -2969,6 +2969,9 @@ impl<
             if previous.mode != mode {
                 self.retire_replaced_interface(id);
             } else if previous.generation != generation || !outbound {
+                if previous.generation != generation {
+                    self.pr_stamper.retire_interface(id);
+                }
                 self.retained_outbound_retire_interface(id);
             }
         }
@@ -3147,7 +3150,6 @@ impl<
     /// this physical interface cannot bind its replacement to old queued bytes.
     #[doc(hidden)]
     pub fn retained_outbound_retire_interface(&mut self, interface: u8) {
-        self.pr_stamper.retire_interface(interface);
         if let Some(slot) = self.interface_slot(interface) {
             self.interfaces.facts[slot].flags &= !2;
         }
@@ -3163,6 +3165,7 @@ impl<
     /// it and forget its facts, as trusted does on re-registration. A reconnect keeps them.
     #[doc(hidden)]
     pub fn retire_replaced_interface(&mut self, interface: u8) {
+        self.pr_stamper.retire_interface(interface);
         self.retained_outbound_retire_interface(interface);
         if let Some(slot) = self.interface_slot(interface) {
             self.discoveries.retire_requester(slot);
