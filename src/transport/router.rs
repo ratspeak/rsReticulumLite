@@ -109,6 +109,45 @@ impl<
     pub fn watched_destinations(&self) -> &[Hash16] {
         self.interfaces.watched_destinations()
     }
+
+    /// Python `request_path(on_interface=None)`: one request on every outbound interface.
+    /// Under the policy's `stamp_prs` one stamp serves them all: without a cached stamp the
+    /// request waits for [`Self::step_path_request_stamp`]. Recorded at once, so its answer
+    /// counts as solicited while the stamp is found.
+    pub fn request_path_all(
+        &mut self,
+        destination_hash: &Hash16,
+        tag: &[u8; 16],
+        now_ms: u64,
+    ) -> Result<PathRequestOutcome, TransportError> {
+        self.clock_ms = now_ms;
+        self.expire_outbound(now_ms);
+        let target = PathRequestTarget::AllExcept(InterfaceId::MAX);
+        let ext = if !self.config.stamp_policy.stamp_prs {
+            None
+        } else if let Some(stamp) = self.pr_stamper.cached(destination_hash, tag) {
+            Some(stamped_path_request_ext(&stamp))
+        } else {
+            if !self.pr_stamper.pending_for(destination_hash, target) {
+                self.queue_path_request_stamp(*destination_hash, *tag, target)?;
+            }
+            self.path_request_times.record(*destination_hash, now_ms);
+            return Ok(PathRequestOutcome::AwaitingStamp);
+        };
+        let request = self.build_path_request(*destination_hash, tag, ext.as_ref())?;
+        let mut queued = false;
+        for slot in 0..REQUESTERS {
+            let interface = self.interfaces.facts(slot);
+            if interface.outbound() {
+                queued |= self.enqueue(interface.id, request, OutboundReason::PathRequest);
+            }
+        }
+        if !queued {
+            return Err(TransportError::Backpressure);
+        }
+        self.path_request_times.record(*destination_hash, now_ms);
+        Ok(PathRequestOutcome::Queued)
+    }
     pub fn set_local_plain_sink(&mut self, destination: Option<Hash16>) {
         self.interfaces.plain_sink = destination;
     }

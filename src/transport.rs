@@ -870,6 +870,22 @@ impl<
                         now_ms,
                     )?;
                 }
+                // The node's own request, as `request_path_all` and rediscovery send it.
+                PathRequestTarget::AllExcept(InterfaceId::MAX) => {
+                    let request =
+                        self.build_path_request(job.destination_hash, &job.tag, Some(&ext))?;
+                    let mut queued = false;
+                    for slot in 0..REQUESTERS {
+                        let interface = self.interfaces.facts(slot);
+                        if interface.outbound() {
+                            queued |=
+                                self.enqueue(interface.id, request, OutboundReason::PathRequest);
+                        }
+                    }
+                    if !queued {
+                        return Err(TransportError::Backpressure);
+                    }
+                }
                 PathRequestTarget::AllExcept(source) => {
                     let request =
                         self.build_path_request(job.destination_hash, &job.tag, Some(&ext))?;
@@ -962,6 +978,14 @@ impl<
             let ext = stamped_path_request_ext(&stamp);
             self.send_path_request(destination_hash, tag, interface_id, Some(&ext), now_ms)?;
             return Ok(PathRequestOutcome::Queued);
+        }
+        // A stamp for an interface the router does not have would be found for nothing.
+        if self
+            .interfaces
+            .router()
+            .is_some_and(|router| router.interface(interface_id).is_none())
+        {
+            return Err(TransportError::UnknownInterface);
         }
         if self
             .pr_stamper

@@ -1111,6 +1111,77 @@ fn own_requested_and_watched_paths_are_learned_over_a_full_uplink_table() {
 }
 
 #[test]
+fn an_own_path_request_reaches_every_interface_under_one_stamp() {
+    use rns_lite_core::pr_stamper::StamperStep;
+    use rns_lite_core::transport::{
+        PR_LENGTH, PR_STAMPED_LENGTH, PathRequestOutcome, path_request_stamp_valid,
+    };
+    let wanted = [0x77; 16];
+    let tag = [0x7A; 16];
+    let payload = |node: &mut TestRouter, interface| {
+        let frame = node.poll_tx_for_interface(interface).unwrap();
+        assert_eq!(frame.reason, OutboundReason::PathRequest);
+        PacketView::parse(frame.packet.as_slice())
+            .unwrap()
+            .payload
+            .to_vec()
+    };
+
+    let mut node = gateway_node(1000);
+    assert_eq!(
+        node.request_path_all(&wanted, &tag, 1_000),
+        Ok(PathRequestOutcome::Queued)
+    );
+    for interface in [LORA, UPLINK] {
+        assert_eq!(payload(&mut node, interface).len(), PR_LENGTH);
+    }
+
+    let mut node = gateway_node(1000);
+    let mut policy = node.stamp_policy();
+    policy.stamp_prs = true;
+    policy.pr_value_fp = 4 * 256;
+    node.set_stamp_policy(policy);
+    assert_eq!(
+        node.request_path_all(&wanted, &tag, 1_000),
+        Ok(PathRequestOutcome::AwaitingStamp)
+    );
+    // A repeat while the stamp is found adds no second search.
+    assert_eq!(
+        node.request_path_all(&wanted, &tag, 1_010),
+        Ok(PathRequestOutcome::AwaitingStamp)
+    );
+    assert!(node.poll_tx_for_interface(LORA).is_none());
+    let mut counter = 0u64;
+    let mut searches = 0;
+    loop {
+        let step = node
+            .step_path_request_stamp(1_100, 64, |candidate| {
+                candidate[..8].copy_from_slice(&counter.to_le_bytes());
+                counter += 1;
+            })
+            .unwrap();
+        searches += 1;
+        match step {
+            StamperStep::Ready { .. } => break,
+            StamperStep::Searching { .. } => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(searches < 1_000);
+    assert!(!node.path_request_stamp_pending());
+    for interface in [LORA, UPLINK] {
+        let payload = payload(&mut node, interface);
+        assert_eq!(payload.len(), PR_STAMPED_LENGTH);
+        assert!(path_request_stamp_valid(
+            &wanted,
+            &tag,
+            &payload[PR_LENGTH + 2..],
+            4 * 256
+        ));
+    }
+}
+
+#[test]
 fn network_peers_receive_announces_from_every_source() {
     let mut config = gateway_config(1000);
     config
