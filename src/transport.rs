@@ -8,9 +8,9 @@ use crate::config::{ConfigError, InterfaceConfig, InterfaceRegistry, InterfaceRo
 use crate::config::{InterfaceMode, LiteConfig};
 use crate::constants::{
     AP_PATH_TIME_SECS, LINK_TIMEOUT_SECS, LOCAL_REBROADCASTS_MAX, MTU,
-    PATH_REQUEST_DUPLICATE_GATE_SECS, PATHFINDER_E_SECS, PATHFINDER_G_SECS, PATHFINDER_M,
-    PATHFINDER_R, QUEUED_ANNOUNCE_LIFE_SECS, REVERSE_TIMEOUT_SECS, ROAMING_PATH_TIME_SECS,
-    TRANSPORT_ID_LENGTH,
+    PATH_REQUEST_DUPLICATE_GATE_SECS, PATH_REQUEST_TIMEOUT_SECS, PATHFINDER_E_SECS,
+    PATHFINDER_G_SECS, PATHFINDER_M, PATHFINDER_R, QUEUED_ANNOUNCE_LIFE_SECS, REVERSE_TIMEOUT_SECS,
+    ROAMING_PATH_TIME_SECS, TRANSPORT_ID_LENGTH,
 };
 use crate::discovery::{
     BeginDiscovery, Discoveries, REQUEST_GATE_MS, REQUESTERS, discovery_timeout, link_deadline,
@@ -1867,17 +1867,23 @@ impl<
         // node-wide mode as a compatibility fallback.
         let path_expiry_secs =
             announce_path_expiry_secs(meta.interface_mode.unwrap_or(self.config.mode));
-        let bulk = self
-            .interfaces
-            .router()
-            .and_then(|r| r.interface(meta.interface_id))
-            .is_some_and(|i| i.bulk_paths)
-            && !self.discoveries.entries.iter().any(|entry| {
-                entry.identity != 0
-                    && entry.requesters != 0
-                    && entry.destination == header.destination_hash
-                    && now_ms < entry.expires_ms
+        // A path this node asked for, or a destination it watches, is never bulk: bulk paths
+        // churn out under a busy uplink, and a full table refuses them outright.
+        let solicited = self.discoveries.entries.iter().any(|entry| {
+            entry.identity != 0
+                && entry.requesters != 0
+                && entry.destination == header.destination_hash
+                && now_ms < entry.expires_ms
+        }) || self
+            .path_request_times
+            .last(&header.destination_hash)
+            .is_some_and(|at| {
+                now_ms.saturating_sub(at) < u64::from(PATH_REQUEST_TIMEOUT_SECS) * 1000
             });
+        let bulk = self.interfaces.router().is_some_and(|r| {
+            r.interface(meta.interface_id).is_some_and(|i| i.bulk_paths)
+                && !r.watches(&header.destination_hash)
+        }) && !solicited;
         let new_destination = self
             .paths
             .get_live(&header.destination_hash, now_ms)

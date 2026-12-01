@@ -1071,6 +1071,46 @@ fn a_requested_path_answered_over_the_uplink_is_protected() {
 }
 
 #[test]
+fn own_requested_and_watched_paths_are_learned_over_a_full_uplink_table() {
+    let lora: Vec<_> = (0..4).map(|i| announce_with_hops(i, 0)).collect();
+    let full = || {
+        let mut node = make_tiny(tiny_config(), TRANSPORT_ID).unwrap();
+        for (offset, announce) in lora.iter().enumerate() {
+            heard(&mut node, announce, LORA, 1_000 + offset as u64);
+        }
+        node
+    };
+
+    // The node's own request: its answer over the uplink takes a slot.
+    let mut node = full();
+    let wanted = announce_with_hops(21, 0);
+    node.request_path(&wanted.destination_hash, &[0x6B; 16], UPLINK, 2_000)
+        .unwrap();
+    while node.poll_tx_for_interface(UPLINK).is_some() {}
+    heard(&mut node, &wanted, UPLINK, 2_100);
+    let entry = node.paths.get(&wanted.destination_hash).unwrap();
+    assert!(!entry.bulk);
+    assert_eq!(node.router_stats().bulk_paths_refused, 0);
+
+    // Once the request has timed out, the same announce is bulk again.
+    let mut node = full();
+    node.request_path(&wanted.destination_hash, &[0x6C; 16], UPLINK, 2_000)
+        .unwrap();
+    while node.poll_tx_for_interface(UPLINK).is_some() {}
+    heard(&mut node, &wanted, UPLINK, 2_000 + 15_000);
+    assert!(!node.has_path(&wanted.destination_hash, 17_000));
+    assert_eq!(node.router_stats().bulk_paths_refused, 1);
+
+    // A watched destination (an enrolled manager) is never bulk.
+    let mut node = full();
+    let manager = announce_with_hops(22, 0);
+    assert!(node.set_watched_destinations(&[manager.destination_hash]));
+    heard(&mut node, &manager, UPLINK, 2_000);
+    assert!(!node.paths.get(&manager.destination_hash).unwrap().bulk);
+    assert_eq!(node.router_stats().bulk_paths_refused, 0);
+}
+
+#[test]
 fn network_peers_receive_announces_from_every_source() {
     let mut config = gateway_config(1000);
     config
