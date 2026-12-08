@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 exclude = ["tests/api"]
 
 [package]
@@ -22,11 +22,11 @@ path = "src/lib.rs"
 unsafe_code = "forbid"
 
 [dependencies]
-ed25519-dalek = { version = "2", default-features = false, features = ["fast", "zeroize"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
 sha2 = { version = "0.10", default-features = false }
 # Endpoint role only (announce-create): derive the X25519 public key + wipe key copies.
 # The relay path does not need these operations.
-x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
 zeroize = { version = "1", default-features = false }
 # Endpoint LXMF single-frame: SINGLE-destination encryption (Token/ECIES). Same RustCrypto
 # primitives rns-crypto builds on; no_std + no-alloc (fixed-buffer / in-place APIs only).
