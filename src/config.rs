@@ -499,8 +499,8 @@ pub struct LiteConfig {
     pub probe_destination_enabled: bool,
     pub ifac: Option<IfacConfig>,
     pub announce_admission: AnnounceAdmissionConfig,
-    /// Network stamp switches and costs (Transport.py). Everything is off by
-    /// default; interface overrides live on [`InterfaceConfig`].
+    /// Network stamp switches and costs (Transport.py), upstream's by default;
+    /// interface overrides live on [`InterfaceConfig`].
     pub stamp_policy: StampPolicy,
 }
 

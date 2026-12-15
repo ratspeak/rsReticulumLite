@@ -1,11 +1,22 @@
 use rns_lite_core::config::{InterfaceConfig, InterfaceRegistry, LiteConfig};
 use rns_lite_core::packet_buffer::{PacketBuffer, WireBuffer};
+use rns_lite_core::stamps::StampPolicy;
 use rns_lite_core::transport::{IngestAction, OutboundReason, RxMeta};
 use rns_lite_core::wire::{
     DestinationType, HeaderType, PacketContext, PacketFlags, PacketHeader, PacketType, PacketView,
     TransportType, build_packet, link_id_from_raw, truncated_packet_hash,
 };
 use rns_lite_core::{LiteNode, Router};
+
+/// These tests cover routing without network stamps, as before upstream 1.6.1.
+const UNSTAMPED: StampPolicy = StampPolicy {
+    stamps_enforced: false,
+    lr_stamps_enforced: false,
+    stamp_destinations: false,
+    stamp_prs: false,
+    always_stamp_lrs: false,
+    ..StampPolicy::DEFAULT
+};
 
 const HELTEC_TRANSPORT_ID: [u8; 16] = *b"rslite-heltec-v3";
 const LORA_IFACE: u8 = 1;
@@ -32,7 +43,10 @@ impl VirtualRelayTopology {
             .unwrap();
         Self {
             relay: Relay::new_router(
-                LiteConfig::ESP32_LORA_TRANSPORT_SMALL,
+                LiteConfig {
+                    stamp_policy: UNSTAMPED,
+                    ..LiteConfig::ESP32_LORA_TRANSPORT_SMALL
+                },
                 HELTEC_TRANSPORT_ID,
                 interfaces,
                 None,

@@ -13,7 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY = "https://github.com/ratspeak/rsReticulumLite"
-EXPECTED_VERSION = "0.1.0"
+EXPECTED_VERSION = "0.2.0"
 EXPECTED_RUST_VERSION = "1.87"
 EXPECTED_RNS_VALIDATOR = "1.6.0"
 SHA_PATTERN = re.compile(r"^[0-9a-f]{40}$")
@@ -231,7 +231,7 @@ def check_release_tag(release_tag: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--release-tag", help="also require the existing annotated tag to match v0.1.0 and HEAD")
+    parser.add_argument("--release-tag", help="also require the existing annotated tag to match the package version and HEAD")
     args = parser.parse_args()
     check_required_files()
     check_metadata()

@@ -3,6 +3,7 @@ use rns_lite_core::identity::{
     LocalIdentity, destination_hash_from_name, identity_hash, name_hash,
 };
 use rns_lite_core::packet_buffer::PacketBuffer;
+use rns_lite_core::stamps::StampPolicy;
 use rns_lite_core::transport::{IngestAction, RxMeta, SmallNode};
 use rns_lite_core::wire::{
     DestinationType, HeaderType, PacketContext, PacketFlags, PacketHeader, PacketType,
@@ -85,12 +86,12 @@ fn destination_hash_matches_rsreticulum_identity() {
     assert_eq!(lite_dest, rns_dest);
 }
 
-#[test]
-fn lite_accepts_rsreticulum_signed_announce() {
+/// A trusted announce of `app_data` as a Header1 packet, with its destination hash.
+fn rsreticulum_announce(app_data: &[u8]) -> (PacketBuffer, [u8; 16]) {
     let identity = rns_identity::identity::Identity::from_private_key(&[0x61; 64]).unwrap();
     let app_name = "lxmf.delivery";
     let announce =
-        rns_identity::announce::AnnounceData::create(&identity, app_name, Some(b"hello"), None)
+        rns_identity::announce::AnnounceData::create(&identity, app_name, Some(app_data), None)
             .unwrap();
     let payload = announce.pack();
     let destination_hash = rns_identity::destination::Destination::hash_from_name_and_identity(
@@ -111,12 +112,74 @@ fn lite_accepts_rsreticulum_signed_announce() {
         destination_hash,
         context: PacketContext::None,
     };
-    let raw = build_packet(header, &payload).unwrap();
+    (build_packet(header, &payload).unwrap(), destination_hash)
+}
 
-    let mut node = SmallNode::new(LiteConfig::ESP32_LORA_TRANSPORT_SMALL, [0xAA; 16]).unwrap();
+#[test]
+fn lite_accepts_rsreticulum_signed_announce() {
+    let (raw, destination_hash) = rsreticulum_announce(b"hello");
+    let config = LiteConfig {
+        stamp_policy: StampPolicy {
+            stamps_enforced: false,
+            ..StampPolicy::DEFAULT
+        },
+        ..LiteConfig::ESP32_LORA_TRANSPORT_SMALL
+    };
+    let mut node = SmallNode::new(config, [0xAA; 16]).unwrap();
     let action = node.ingest(raw.as_slice(), RxMeta::new(1), 1000).unwrap();
     assert_eq!(action, IngestAction::ScheduledAnnounce);
     assert!(node.has_path(&destination_hash, 1000));
+}
+
+// Upstream 1.6.2 enforces by default: an unstamped announce is dropped, one
+// carrying a trusted destination stamp of the required value is learned.
+#[test]
+fn default_policy_enforces_rsreticulum_announce_stamps() {
+    let (unstamped, destination_hash) = rsreticulum_announce(b"hello");
+    let mut node = SmallNode::new(LiteConfig::ESP32_LORA_TRANSPORT_SMALL, [0xAA; 16]).unwrap();
+    assert!(node.stamp_policy().stamps_enforced);
+    let action = node
+        .ingest(unstamped.as_slice(), RxMeta::new(1), 1000)
+        .unwrap();
+    assert_eq!(action, IngestAction::Dropped);
+    assert_eq!(node.stats().stamp_dropped, 1);
+
+    let identity = rns_identity::identity::Identity::from_private_key(&[0x61; 64]).unwrap();
+    let (stamp, _) = rns_identity::announce::generate_destination_stamp(
+        &destination_hash,
+        &identity.get_public_key(),
+        &rns_identity::name_hash::name_hash("lxmf.delivery"),
+        8.0,
+        &rns_identity::stamps::StampControl::default(),
+    )
+    .unwrap()
+    .unwrap();
+    let ext = rns_identity::announce::AnnounceStampExt {
+        stamp,
+        lr_cost: 12.5,
+    }
+    .encode()
+    .unwrap();
+    let (stamped, _) = rsreticulum_announce(&[&b"hello"[..], &ext].concat());
+    let mut node = SmallNode::new(
+        LiteConfig {
+            stamp_policy: StampPolicy {
+                destination_cost_fp: 8 * 256,
+                ..StampPolicy::DEFAULT
+            },
+            ..LiteConfig::ESP32_LORA_TRANSPORT_SMALL
+        },
+        [0xAA; 16],
+    )
+    .unwrap();
+    let action = node
+        .ingest(stamped.as_slice(), RxMeta::new(1), 1000)
+        .unwrap();
+    assert_eq!(action, IngestAction::ScheduledAnnounce);
+    assert_eq!(
+        node.known_destination_link_cost_fp(&destination_hash),
+        Some(3200)
+    );
 }
 
 // Reverse of `lite_accepts_rsreticulum_signed_announce`: the trusted upstream
@@ -1333,9 +1396,15 @@ fn plain_and_group_filter_matches_trusted_transport() {
                             TransportQueryResponse::FloatResult(Some(_))
                         );
 
-                        let mut node =
-                            SmallNode::new(LiteConfig::ESP32_LORA_TRANSPORT_SMALL, [0xAA; 16])
-                                .unwrap();
+                        // The packet filter alone: no stamp enforcement after it.
+                        let config = LiteConfig {
+                            stamp_policy: StampPolicy {
+                                stamps_enforced: false,
+                                ..StampPolicy::DEFAULT
+                            },
+                            ..LiteConfig::ESP32_LORA_TRANSPORT_SMALL
+                        };
+                        let mut node = SmallNode::new(config, [0xAA; 16]).unwrap();
                         let lite = !matches!(
                             node.ingest(raw.as_slice(), RxMeta::new(1), 1000),
                             Ok(IngestAction::Dropped)

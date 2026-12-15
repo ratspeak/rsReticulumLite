@@ -1,7 +1,7 @@
 //! Proof-of-work stamp primitives in fixed point, without heap or floats.
 //!
 //! Ported from the trusted `rns-identity` stamps module (Python reference
-//! `RNS/Stamps.py`, 1.6.0). Costs and values carry 8 fractional bits: a cost
+//! `RNS/Stamps.py`, 1.6.2). Costs and values carry 8 fractional bits: a cost
 //! of 1.0 is 256. Searches are resumable and take candidates from the caller,
 //! so the crate never needs an RNG and a firmware loop is never blocked.
 
@@ -561,8 +561,8 @@ pub const LR_COST_FP: u16 = 3200;
 pub const STAMP_TIMEOUT_MS: u32 = 15_000;
 
 /// Network stamp switches and costs, as Python keeps them on `Transport`.
-/// Costs are fixed point (1.0 = 256). Every switch defaults to upstream, so
-/// nothing is enforced and nothing is generated until the host opts in.
+/// Costs are fixed point (1.0 = 256). Every switch defaults to upstream 1.6.2:
+/// stamps are generated and enforced.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StampPolicy {
     /// `STAMPS_ENABLED`: check announce and path-request stamps.
@@ -577,7 +577,7 @@ pub struct StampPolicy {
     pub stamp_prs: bool,
     /// `STAMP_LRS`.
     pub stamp_lrs: bool,
-    /// `ALWAYS_STAMP_LRS`.
+    /// `ALWAYS_STAMP_LRS`: stamp link requests at `lr_cost_fp` when no cost is announced.
     pub always_stamp_lrs: bool,
     /// `DESTINATION_COST`: required announce stamp value.
     pub destination_cost_fp: u16,
@@ -598,12 +598,12 @@ pub struct StampPolicy {
 impl StampPolicy {
     pub const DEFAULT: Self = Self {
         stamps_enabled: true,
-        stamps_enforced: false,
-        lr_stamps_enforced: false,
-        stamp_destinations: false,
-        stamp_prs: false,
+        stamps_enforced: true,
+        lr_stamps_enforced: true,
+        stamp_destinations: true,
+        stamp_prs: true,
         stamp_lrs: true,
-        always_stamp_lrs: false,
+        always_stamp_lrs: true,
         destination_cost_fp: DESTINATION_COST_FP,
         destination_value_fp: DESTINATION_VALUE_FP,
         pr_cost_fp: PR_COST_FP,
@@ -640,11 +640,12 @@ impl StampPolicy {
         }
     }
 
-    /// The `enable_stamping` switch.
+    /// The `enable_stamping` switch; it also restores `always_stamp_lrs`.
     pub fn enable_stamping(&mut self) {
         self.stamp_destinations = true;
         self.stamp_prs = true;
         self.stamp_lrs = true;
+        self.always_stamp_lrs = true;
     }
 
     /// The `enforce_stamps` switch.
@@ -914,11 +915,33 @@ mod tests {
     }
 
     #[test]
+    fn default_policy_is_upstream_1_6_2() {
+        let p = StampPolicy::DEFAULT;
+        assert!(p.stamps_enabled && p.stamps_enforced && p.lr_stamps_enforced);
+        assert!(p.stamp_destinations && p.stamp_prs && p.stamp_lrs && p.always_stamp_lrs);
+        assert_eq!(p.lr_cost_fp, 3200);
+        assert_eq!(p.link_request_cost_fp(None), Some(3200));
+        assert_eq!(p.link_request_cost_fp(Some(832)), Some(832));
+        assert_eq!(p.responder_link_cost_fp(None), Some(3200));
+        assert_eq!(StampPolicy::default(), p);
+    }
+
+    #[test]
     fn policy_switches_and_clamps_follow_upstream() {
-        let mut p = StampPolicy::default();
+        let off = StampPolicy {
+            stamps_enforced: false,
+            lr_stamps_enforced: false,
+            stamp_destinations: false,
+            stamp_prs: false,
+            stamp_lrs: false,
+            always_stamp_lrs: false,
+            ..StampPolicy::DEFAULT
+        };
+        let mut p = off;
         p.enable_stamping();
-        assert!(p.stamp_destinations && p.stamp_prs && p.stamp_lrs && !p.stamps_enforced);
-        let mut p = StampPolicy::default();
+        assert!(p.stamp_destinations && p.stamp_prs && p.stamp_lrs && p.always_stamp_lrs);
+        assert!(!p.stamps_enforced);
+        let mut p = off;
         p.enforce();
         assert!(p.stamps_enforced && p.lr_stamps_enforced && !p.stamp_prs);
         assert_eq!(StampPolicy::clamp_cost_fp(30_000), 25_600);

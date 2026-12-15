@@ -47,9 +47,10 @@ pub type Esp32PsramNode = LiteNode<1024, 2048, 128, 128, 64, 256, 128, KNOWN_DES
 /// Smallest preset, paired with [`LiteConfig::ESP32_LORA_TRANSPORT_MICRO`].
 /// Tests assert a 33 KiB node budget on their build target. Check the actual target layout,
 /// construction temporaries and available device memory before allocating it.
-/// It has no room for path-request stamp generation: with `stamp_prs` on, its requests are
-/// refused with [`TransportError::StampQueueFull`]. Hosts that stamp name a larger stamper.
-pub type MicroNode = LiteNode<48, 64, 8, 8, 4, 8, 8, KNOWN_DESTINATIONS_MICRO, 8, Endpoint, 0, 0>;
+/// Its path-request stamper searches one stamp at a time, since enforcing transport nodes drop
+/// unstamped requests: other requests meanwhile are refused with
+/// [`TransportError::StampQueueFull`].
+pub type MicroNode = LiteNode<48, 64, 8, 8, 4, 8, 8, KNOWN_DESTINATIONS_MICRO, 8, Endpoint, 1, 1>;
 
 /// Endpoint local slots, shared by own destinations and local Links without a Link cap.
 pub const ENDPOINT_LOCAL_SLOTS: usize = 4;
@@ -3326,6 +3327,25 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey};
     use std::vec::Vec;
 
+    /// Routing tests run without network stamps, as before upstream 1.6.1;
+    /// stamp behaviour is tested where a policy is set.
+    const UNSTAMPED: StampPolicy = StampPolicy {
+        stamps_enforced: false,
+        lr_stamps_enforced: false,
+        stamp_destinations: false,
+        stamp_prs: false,
+        always_stamp_lrs: false,
+        ..StampPolicy::DEFAULT
+    };
+    const SMALL: LiteConfig = LiteConfig {
+        stamp_policy: UNSTAMPED,
+        ..LiteConfig::ESP32_LORA_TRANSPORT_SMALL
+    };
+    const MICRO: LiteConfig = LiteConfig {
+        stamp_policy: UNSTAMPED,
+        ..LiteConfig::ESP32_LORA_TRANSPORT_MICRO
+    };
+
     // Protocol-level tests inspect queue output independently of a host's seven-target
     // retained adapter. Interface IDs in these cases cover the full u8 transport domain.
     trait TestQueueDrain {
@@ -3390,7 +3410,7 @@ mod tests {
 
     #[test]
     fn recursive_micro_budget_capacity_and_disabled_retirement() {
-        let mut n = MicroNode::new(LiteConfig::ESP32_LORA_TRANSPORT_MICRO, TRANSPORT_ID).unwrap();
+        let mut n = MicroNode::new(MICRO, TRANSPORT_ID).unwrap();
         assert!(core::mem::size_of_val(&n) <= 33 * 1024);
         for index in 0..4u8 {
             let request = path_request([index; 16], [index; 16]);
@@ -3515,8 +3535,7 @@ mod tests {
 
     #[test]
     fn endpoint_request_path_builds_wire_packet_and_enqueues() {
-        let mut node =
-            SmallNode::new(LiteConfig::ESP32_LORA_TRANSPORT_SMALL, TRANSPORT_ID).unwrap();
+        let mut node = SmallNode::new(SMALL, TRANSPORT_ID).unwrap();
         let dest = [0x11u8; 16];
         let tag = [0x22u8; 16];
         node.request_path(&dest, &tag, IFACE, 1000).unwrap();
@@ -3539,8 +3558,7 @@ mod tests {
     fn relay_accepts_announce_with_large_app_data() {
         // app_data above the OLD relay caps (128 SMALL / 256) but within the single-packet wire
         // max — must be learned, not black-holed by the relay.
-        let mut node =
-            SmallNode::new(LiteConfig::ESP32_LORA_TRANSPORT_SMALL, TRANSPORT_ID).unwrap();
+        let mut node = SmallNode::new(SMALL, TRANSPORT_ID).unwrap();
         let app_data = [0x5au8; 300];
         let ann = signed_announce([0x9u8; 32], "lxmf.delivery", &app_data);
         let action = node
@@ -3555,8 +3573,7 @@ mod tests {
 
     #[test]
     fn header1_announce_without_room_for_a_transport_id_is_a_protocol_violation() {
-        let mut node =
-            SmallNode::new(LiteConfig::ESP32_LORA_TRANSPORT_SMALL, TRANSPORT_ID).unwrap();
+        let mut node = SmallNode::new(SMALL, TRANSPORT_ID).unwrap();
         let fits = signed_announce([0xA1u8; 32], "lxmf.delivery", &[0x5au8; 317]);
         assert_eq!(fits.raw.len(), crate::constants::MTU - 16);
         assert_eq!(
@@ -3579,8 +3596,7 @@ mod tests {
         // Python 1.3.8 Packet.py / trusted actor/inbound.rs: parse-reject raw hops >=
         // PATHFINDER_M for ALL packet types, before dedup — a second copy is still Dropped
         // (never Duplicate), proving the packet never reached the hashlist.
-        let mut node =
-            SmallNode::new(LiteConfig::ESP32_LORA_TRANSPORT_SMALL, TRANSPORT_ID).unwrap();
+        let mut node = SmallNode::new(SMALL, TRANSPORT_ID).unwrap();
         let ann = signed_announce([0x77u8; 32], "lxmf.delivery", b"");
         let mut packets = [
             ann.raw,
@@ -3637,8 +3653,7 @@ mod tests {
         // Trusted outbound.rs / Python Transport.py: a path request for our OWN
         // destination is never forwarded, even as a transport node — Dropped is the
         // signal the FFI turns into the host re-announce.
-        let mut node =
-            SmallNode::new(LiteConfig::ESP32_LORA_TRANSPORT_SMALL, TRANSPORT_ID).unwrap();
+        let mut node = SmallNode::new(SMALL, TRANSPORT_ID).unwrap();
         assert!(node.config.transport_enabled);
         let own = [0x51u8; 16];
         assert!(node.register_own_destination(own));
@@ -3656,8 +3671,7 @@ mod tests {
 
     #[test]
     fn clear_own_destinations_resets_registration() {
-        let mut node =
-            SmallNode::new(LiteConfig::ESP32_LORA_TRANSPORT_SMALL, TRANSPORT_ID).unwrap();
+        let mut node = SmallNode::new(SMALL, TRANSPORT_ID).unwrap();
         let a = [0x71u8; 16];
         assert!(node.register_own_destination(a));
         assert!(node.is_own_destination(&a));
@@ -3670,8 +3684,7 @@ mod tests {
 
     #[test]
     fn own_destination_announce_echo_is_validated_but_never_routed() {
-        let mut node =
-            SmallNode::new(LiteConfig::ESP32_LORA_TRANSPORT_SMALL, TRANSPORT_ID).unwrap();
+        let mut node = SmallNode::new(SMALL, TRANSPORT_ID).unwrap();
         let ann = signed_announce([0x21u8; 32], "lxmf.delivery", b"self");
         assert!(node.register_own_destination(ann.destination_hash));
         let mut forged = ann.raw;
@@ -3905,7 +3918,7 @@ mod tests {
     }
 
     fn node() -> SmallNode {
-        SmallNode::new(LiteConfig::ESP32_LORA_TRANSPORT_SMALL, TRANSPORT_ID).unwrap()
+        SmallNode::new(SMALL, TRANSPORT_ID).unwrap()
     }
 
     #[test]
@@ -4112,7 +4125,7 @@ mod tests {
 
     fn ifac_config() -> (LiteConfig, [u8; 64]) {
         let key = [0x73; 64];
-        let mut config = LiteConfig::ESP32_LORA_TRANSPORT_SMALL;
+        let mut config = SMALL;
         config.ifac = Some(IfacConfig { key, size: 8 });
         (config, key)
     }
@@ -4231,7 +4244,7 @@ mod tests {
 
     // A neighbouring relay's actual rebroadcast of `raw`: Header2, its transport ID, hops + 1.
     fn relay_copy(raw: &[u8], relay: [u8; 16], now_ms: u64) -> WireBuffer {
-        let mut relay_node = SmallNode::new(LiteConfig::ESP32_LORA_TRANSPORT_SMALL, relay).unwrap();
+        let mut relay_node = SmallNode::new(SMALL, relay).unwrap();
         assert_eq!(
             relay_node.ingest(raw, RxMeta::new(IFACE), now_ms).unwrap(),
             IngestAction::ScheduledAnnounce
@@ -4329,7 +4342,7 @@ mod tests {
     fn rebroadcast_jitter_differs_between_relays() {
         let announce = signed_announce([0x17; 32], "lxmf.delivery", b"jitter");
         let due = |relay: [u8; 16]| {
-            let mut n = SmallNode::new(LiteConfig::ESP32_LORA_TRANSPORT_SMALL, relay).unwrap();
+            let mut n = SmallNode::new(SMALL, relay).unwrap();
             n.ingest(announce.raw.as_slice(), RxMeta::new(IFACE), 1000)
                 .unwrap();
             n.announce_schedule
@@ -4534,7 +4547,7 @@ mod tests {
 
     #[test]
     fn admission_drop_happens_before_announce_validation_and_learning() {
-        let mut config = LiteConfig::ESP32_LORA_TRANSPORT_SMALL;
+        let mut config = SMALL;
         config.announce_admission = crate::announce_admission::AnnounceAdmissionConfig {
             steady_per_sec: 1,
             grace_per_sec: 1,
@@ -4565,7 +4578,7 @@ mod tests {
 
     #[test]
     fn path_response_announce_is_exempt_from_admission_budget() {
-        let mut config = LiteConfig::ESP32_LORA_TRANSPORT_SMALL;
+        let mut config = SMALL;
         config.announce_admission = crate::announce_admission::AnnounceAdmissionConfig {
             steady_per_sec: 1,
             grace_per_sec: 1,
@@ -4760,7 +4773,7 @@ mod tests {
         // where Python ignores the request; either way it is no longer in flight.
         // One-slot announce cache so the second announce evicts the first.
         type TinyCacheNode = LiteNode<8, 16, 1, 4, 4, 8, 4>;
-        let mut config = LiteConfig::ESP32_LORA_TRANSPORT_SMALL;
+        let mut config = SMALL;
         config.mode = crate::config::InterfaceMode::Gateway; // discovery-capable
         config.table_caps = crate::config::TableCaps {
             path_entries: 8,
@@ -5185,6 +5198,20 @@ mod tests {
     }
 
     #[test]
+    fn default_policy_drops_unstamped_announces_and_path_requests() {
+        let mut node =
+            SmallNode::new(LiteConfig::ESP32_LORA_TRANSPORT_SMALL, TRANSPORT_ID).unwrap();
+        let announce = signed_announce([0x15; 32], "lxmf.delivery", b"node");
+        let request = path_request([0x77; 16], [0x66; 16]);
+        for raw in [announce.raw.as_slice(), request.as_slice()] {
+            let action = node.ingest(raw, RxMeta::new(IFACE), 1000).unwrap();
+            assert_eq!(action, IngestAction::Dropped);
+        }
+        assert_eq!(node.stats().stamp_dropped, 2);
+        assert!(node.take_queued().is_none());
+    }
+
+    #[test]
     fn endpoint_does_not_search_for_a_boundary_arrival() {
         // Upstream limits a Boundary search to BOUNDARY_SEARCH_MODES targets
         // (Transport.py); an Endpoint's host cannot apply that.
@@ -5596,8 +5623,8 @@ mod tests {
         // Cardputer budget (no PSRAM, ~55 KB free heap): the MICRO node must stay <= 32 KB so
         // cap drift can't silently blow the internal-heap allocation.
         let micro = core::mem::size_of::<MicroNode>();
-        // Two compact policy arrays add 224 bytes to the MICRO profile.
-        assert_eq!(micro, 33_632, "MicroNode layout changed unexpectedly");
+        // Two compact policy arrays add 224 bytes, a one-job path-request stamper 112.
+        assert_eq!(micro, 33_744, "MicroNode layout changed unexpectedly");
         assert!(micro <= 33 * 1024, "MicroNode grew to {micro} B (> 33 KB)");
         std::println!(
             "MicroNode={micro} SmallNode={} Esp32PsramNode={} OutboundFrame={} OutboundLifetime={} token={}",
@@ -5610,6 +5637,20 @@ mod tests {
         // Profile caps must construct within their node type's const-generic capacities.
         assert!(MicroNode::new(LiteConfig::ESP32_LORA_TRANSPORT_MICRO, TRANSPORT_ID).is_ok());
         assert!(SmallNode::new(LiteConfig::ESP32_LORA_TRANSPORT_SMALL, TRANSPORT_ID).is_ok());
+    }
+
+    #[test]
+    fn micro_node_stamps_one_path_request_at_a_time() {
+        let mut node =
+            MicroNode::new(LiteConfig::ESP32_LORA_TRANSPORT_MICRO, TRANSPORT_ID).unwrap();
+        assert_eq!(
+            node.request_path(&[0x71; 16], &[1; 16], IFACE, 1000),
+            Ok(PathRequestOutcome::AwaitingStamp)
+        );
+        assert_eq!(
+            node.request_path(&[0x72; 16], &[2; 16], IFACE, 1000),
+            Err(TransportError::StampQueueFull)
+        );
     }
 
     #[test]
@@ -5685,7 +5726,7 @@ mod tests {
     fn enqueue_wraps_max_ifac_at_exact_wire_budget() {
         // A proven wide host interface can use all564 wire bytes; the radio
         // default remains508 and is tested separately below.
-        let mut config = LiteConfig::ESP32_LORA_TRANSPORT_SMALL;
+        let mut config = SMALL;
         config.ifac = Some(crate::config::IfacConfig {
             key: [0x11; 64],
             size: 64,
@@ -5831,7 +5872,7 @@ mod tests {
     #[test]
     fn sixteen_routes_keep_signed_cache_coverage_with_four_scheduled_announces() {
         type CapacityNode = LiteNode<16, 64, 16, 8, 4, 16, 8, KNOWN_DESTINATIONS_SMALL, 4>;
-        let mut config = LiteConfig::ESP32_LORA_TRANSPORT_SMALL;
+        let mut config = SMALL;
         config.table_caps = crate::config::TableCaps {
             path_entries: 16,
             announce_entries: 16,
@@ -6059,7 +6100,7 @@ mod tests {
     #[test]
     fn general_link_radio_ifac_boundary_preserves_fitting_non_link_traffic() {
         for size in 0..=64 {
-            let mut config = LiteConfig::ESP32_LORA_TRANSPORT_SMALL;
+            let mut config = SMALL;
             if size > 0 {
                 config.ifac = Some(crate::config::IfacConfig {
                     key: [0x11; 64],
@@ -6282,7 +6323,7 @@ mod tests {
     type TestRouter = LiteNode<8, 32, 8, 8, 4, 8, 8, 0, 8, Router>;
 
     fn router(interfaces: &[InterfaceConfig]) -> TestRouter {
-        let mut config = LiteConfig::ESP32_LORA_TRANSPORT_MICRO;
+        let mut config = MICRO;
         config.table_caps.path_entries = 8;
         config.table_caps.packet_hashes = 32;
         config.table_caps.tx_queue_depth = 8;
@@ -6657,8 +6698,7 @@ mod tests {
     #[test]
     fn endpoint_local_pool_and_announce_actions_are_unchanged() {
         assert_eq!(core::mem::size_of::<<Endpoint as Model>::Local>(), 68);
-        let mut node =
-            SmallNode::new(LiteConfig::ESP32_LORA_TRANSPORT_SMALL, TRANSPORT_ID).unwrap();
+        let mut node = SmallNode::new(SMALL, TRANSPORT_ID).unwrap();
         // The four shared slots still take Links alone; there is no separate Link cap.
         for i in 0..ENDPOINT_LOCAL_SLOTS as u8 {
             assert!(node.register_local_link([i; 16]));
@@ -6684,7 +6724,7 @@ mod tests {
 
     #[test]
     fn endpoint_layout_and_transit_key_storage_remain_bounded() {
-        assert_eq!(core::mem::size_of::<MicroNode>(), 33632);
+        assert_eq!(core::mem::size_of::<MicroNode>(), 33744);
         assert_eq!(core::mem::size_of::<SmallNode>(), 220440);
         assert_eq!(core::mem::size_of::<LinkEntry>(), 88);
         type ConstrainedRouter = LiteNode<16, 64, 16, 8, 4, 16, 8, 0, 4, Router>;

@@ -11,6 +11,7 @@ use rns_lite_core::ifac::{has_ifac_flag, ifac_sign_into, ifac_verify_into};
 use rns_lite_core::lora::LoraModemConfig;
 use rns_lite_core::model::Router;
 use rns_lite_core::packet_buffer::{PacketBuffer, WireBuffer};
+use rns_lite_core::stamps::StampPolicy;
 use rns_lite_core::tables::InterfaceId;
 use rns_lite_core::transport::{
     IngestAction, LOCAL_LINKS_MAX, LiteNode, OutboundReason, RouterOutboundFrame, RxMeta,
@@ -19,6 +20,16 @@ use rns_lite_core::transport::{
 use rns_lite_core::wire::{
     DestinationType, HeaderType, PacketContext, PacketFlags, PacketHeader, PacketType, PacketView,
     TransportType, build_packet,
+};
+
+/// These tests cover routing without network stamps, as before upstream 1.6.1.
+const UNSTAMPED: StampPolicy = StampPolicy {
+    stamps_enforced: false,
+    lr_stamps_enforced: false,
+    stamp_destinations: false,
+    stamp_prs: false,
+    always_stamp_lrs: false,
+    ..StampPolicy::DEFAULT
 };
 
 const TRANSPORT_ID: [u8; 16] = [0x42; 16];
@@ -35,7 +46,10 @@ fn multi_config(interfaces: &[InterfaceConfig], total_queue_depth: usize) -> Rou
     for interface in interfaces {
         registry.register(*interface).unwrap();
     }
-    let mut config = LiteConfig::ESP32_LORA_TRANSPORT_MICRO;
+    let mut config = LiteConfig {
+        stamp_policy: UNSTAMPED,
+        ..LiteConfig::ESP32_LORA_TRANSPORT_MICRO
+    };
     config.table_caps = TableCaps {
         path_entries: 16,
         announce_entries: 16,
