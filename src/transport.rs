@@ -337,6 +337,8 @@ pub enum TransportError {
     CapacityTooSmall,
     /// The path-request stamp queue is full; the request was dropped.
     StampQueueFull,
+    /// The host's stamp hash disagreed with software on a hit; the job keeps its place.
+    StampHashMismatch,
     Wire(WireError),
     Buffer(BufferError),
     Announce(AnnounceError),
@@ -859,6 +861,34 @@ impl<
         self.clock_ms = now_ms;
         self.expire_outbound(now_ms);
         let step = self.pr_stamper.step(now_ms, attempt_budget, fill);
+        self.send_stamped_path_request(step, now_ms)
+    }
+
+    /// [`Self::step_path_request_stamp`] with each candidate hashed by `hash`, which returns the
+    /// SHA-256 of the message it is given, for a hardware engine. Every hit is re-checked in
+    /// software; a mismatch returns [`TransportError::StampHashMismatch`] and the job carries
+    /// on with [`Self::step_path_request_stamp`].
+    pub fn step_path_request_stamp_hashed(
+        &mut self,
+        now_ms: u64,
+        attempt_budget: u32,
+        fill: impl FnMut(&mut [u8; NETWORK_STAMP_SIZE]),
+        hash: impl FnMut(&[u8]) -> [u8; 32],
+    ) -> Result<StamperStep, TransportError> {
+        self.clock_ms = now_ms;
+        self.expire_outbound(now_ms);
+        let step = self
+            .pr_stamper
+            .step_hashed(now_ms, attempt_budget, fill, hash)
+            .map_err(|_| TransportError::StampHashMismatch)?;
+        self.send_stamped_path_request(step, now_ms)
+    }
+
+    fn send_stamped_path_request(
+        &mut self,
+        step: StamperStep,
+        now_ms: u64,
+    ) -> Result<StamperStep, TransportError> {
         if let StamperStep::Ready { job, stamp } = step {
             let ext = stamped_path_request_ext(&stamp);
             match job.target {
@@ -5650,6 +5680,47 @@ mod tests {
         assert_eq!(
             node.request_path(&[0x72; 16], &[2; 16], IFACE, 1000),
             Err(TransportError::StampQueueFull)
+        );
+    }
+
+    #[test]
+    fn hashed_path_request_stamps_are_rechecked_and_a_mismatch_keeps_the_job() {
+        use sha2::{Digest, Sha256};
+        let mut node =
+            MicroNode::new(LiteConfig::ESP32_LORA_TRANSPORT_MICRO, TRANSPORT_ID).unwrap();
+        let (destination, tag) = ([0x71; 16], [1; 16]);
+        assert_eq!(
+            node.request_path(&destination, &tag, IFACE, 1000),
+            Ok(PathRequestOutcome::AwaitingStamp)
+        );
+        let mut counter = 0u64;
+        let mut fill = |candidate: &mut [u8; NETWORK_STAMP_SIZE]| {
+            counter += 1;
+            candidate[..8].copy_from_slice(&counter.to_le_bytes());
+        };
+        assert_eq!(
+            node.step_path_request_stamp_hashed(1000, 64, &mut fill, |_| [0; 32]),
+            Err(TransportError::StampHashMismatch)
+        );
+        assert!(node.path_request_stamp_pending());
+        while node.path_request_stamp_pending() {
+            let step = node.step_path_request_stamp_hashed(1000, 4096, &mut fill, |message| {
+                Sha256::digest(message).into()
+            });
+            assert!(matches!(
+                step,
+                Ok(StamperStep::Searching { .. } | StamperStep::Ready { .. })
+            ));
+        }
+        let stamp = node.cached_path_request_stamp(&destination, &tag).unwrap();
+        let cost = node.stamp_policy().pr_cost_fp;
+        assert_eq!(
+            crate::stamps::stamp_valid_fp(
+                &stamp,
+                cost,
+                &crate::pr_stamper::pr_stamp_material(&destination, &tag)
+            ),
+            Ok(true)
         );
     }
 

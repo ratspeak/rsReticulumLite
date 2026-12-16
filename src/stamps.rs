@@ -288,6 +288,10 @@ pub enum StampError {
     FpOutOfRange(u16),
 }
 
+/// A caller-computed stamp hash met the target but differs from the software hash.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HashMismatch;
+
 /// Wire encoding: integer byte first.
 pub const fn fp_to_bytes(fp: u16) -> [u8; 2] {
     fp.to_be_bytes()
@@ -464,11 +468,36 @@ impl<const N: usize> StampSearch<N> {
             return self.progress;
         }
         let hash = stamp_hash(&self.prefix, candidate);
+        self.settle(candidate, &hash)
+    }
+
+    /// [`Self::offer`] with `SHA256(workblock || candidate)` computed by the caller, such as a
+    /// hardware engine. A hit is re-checked in software; on a mismatch the software hash judges
+    /// the candidate and the mismatch is reported.
+    pub fn offer_digest(
+        &mut self,
+        candidate: &[u8; N],
+        digest: &[u8; 32],
+    ) -> Result<Progress<N>, HashMismatch> {
+        if !matches!(self.progress, Progress::Searching { .. }) {
+            return Ok(self.progress);
+        }
+        if self.target.accepts(digest) {
+            let software = stamp_hash(&self.prefix, candidate);
+            if software != *digest {
+                self.settle(candidate, &software);
+                return Err(HashMismatch);
+            }
+        }
+        Ok(self.settle(candidate, digest))
+    }
+
+    fn settle(&mut self, candidate: &[u8; N], hash: &[u8; 32]) -> Progress<N> {
         self.attempts += 1;
-        self.progress = if self.target.accepts(&hash) {
+        self.progress = if self.target.accepts(hash) {
             Progress::Complete {
                 stamp: *candidate,
-                value_fp: stamp_value_fp_from_hash(&hash),
+                value_fp: stamp_value_fp_from_hash(hash),
             }
         } else if self.attempts == self.limit {
             Progress::Exhausted
@@ -492,6 +521,24 @@ impl<const N: usize> StampSearch<N> {
             self.offer(&candidate);
         }
         self.progress
+    }
+
+    /// [`Self::step`] with each candidate hashed by `digest`, as [`Self::offer_digest`].
+    pub fn step_digest(
+        &mut self,
+        attempt_budget: u32,
+        mut fill: impl FnMut(&mut [u8; N]),
+        mut digest: impl FnMut(&[u8; N]) -> [u8; 32],
+    ) -> Result<Progress<N>, HashMismatch> {
+        let mut candidate = [0u8; N];
+        for _ in 0..attempt_budget {
+            if !matches!(self.progress, Progress::Searching { .. }) {
+                break;
+            }
+            fill(&mut candidate);
+            self.offer_digest(&candidate, &digest(&candidate))?;
+        }
+        Ok(self.progress)
     }
 }
 
@@ -843,6 +890,41 @@ mod tests {
             }
         };
         assert_eq!(run(1), run(4096));
+    }
+
+    #[test]
+    fn caller_hashed_search_finds_the_software_stamp_and_refuses_a_false_hit() {
+        let sha = |candidate: &[u8; 14]| -> [u8; 32] {
+            let mut message = b"material".to_vec();
+            message.extend_from_slice(candidate);
+            Sha256::digest(&message).into()
+        };
+        let mut seed = 0u64;
+        let mut software = NetworkStampSearch::new(b"material", 6 * 256 + 128, 1 << 20).unwrap();
+        let expected = loop {
+            match software.step(512, counter_fill(&mut seed)) {
+                Progress::Searching { .. } => {}
+                done => break done,
+            }
+        };
+        let mut seed = 0u64;
+        let mut hashed = NetworkStampSearch::new(b"material", 6 * 256 + 128, 1 << 20).unwrap();
+        let found = loop {
+            match hashed.step_digest(512, counter_fill(&mut seed), sha) {
+                Ok(Progress::Searching { .. }) => {}
+                done => break done,
+            }
+        };
+        assert_eq!(found, Ok(expected));
+        assert_eq!(hashed.attempts(), software.attempts());
+
+        let mut search = NetworkStampSearch::new(b"material", 20 * 256, 1 << 20).unwrap();
+        assert_eq!(search.offer_digest(&[7; 14], &[0; 32]), Err(HashMismatch));
+        assert_eq!(search.progress(), Progress::Searching { attempts: 1 });
+        assert_eq!(
+            search.offer_digest(&[8; 14], &sha(&[8; 14])),
+            Ok(Progress::Searching { attempts: 2 })
+        );
     }
 
     #[test]
