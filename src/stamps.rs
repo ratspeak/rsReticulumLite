@@ -687,12 +687,11 @@ impl StampPolicy {
         }
     }
 
-    /// The `enable_stamping` switch; it also restores `always_stamp_lrs`.
+    /// The `enable_stamping` switch; `always_stamp_lrs` is left as set.
     pub fn enable_stamping(&mut self) {
         self.stamp_destinations = true;
         self.stamp_prs = true;
         self.stamp_lrs = true;
-        self.always_stamp_lrs = true;
     }
 
     /// The `enforce_stamps` switch.
@@ -1021,8 +1020,8 @@ mod tests {
         };
         let mut p = off;
         p.enable_stamping();
-        assert!(p.stamp_destinations && p.stamp_prs && p.stamp_lrs && p.always_stamp_lrs);
-        assert!(!p.stamps_enforced);
+        assert!(p.stamp_destinations && p.stamp_prs && p.stamp_lrs);
+        assert!(!p.always_stamp_lrs && !p.stamps_enforced);
         let mut p = off;
         p.enforce();
         assert!(p.stamps_enforced && p.lr_stamps_enforced && !p.stamp_prs);
