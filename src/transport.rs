@@ -2494,6 +2494,7 @@ impl<
                     requested_mode: request.signalling.mode,
                     accepted_mtu_ceiling: 500,
                     validated: false,
+                    closed: false,
                     expires_ms: link_deadline(
                         now_ms,
                         path.hops,
@@ -2706,7 +2707,9 @@ impl<
             self.packet_hashes
                 .insert(hash, now_ms.saturating_add(HASHLIST_LIFETIME_MS), now_ms);
         }
-        if link.validated {
+        if link.validated && header.context == PacketContext::LinkClose {
+            self.links.mark_closed(&link.link_id, now_ms);
+        } else if link.validated {
             self.links.touch(
                 &link.link_id,
                 now_ms.saturating_add((LINK_TIMEOUT_SECS as u64) * 1000),
@@ -5376,6 +5379,51 @@ mod tests {
                 .unwrap(),
             IngestAction::ForwardedTransport
         );
+    }
+
+    #[test]
+    fn a_full_transit_link_table_reuses_only_a_closed_links_slot() {
+        let announce = signed_announce([0x1B; 32], "lxmf.delivery", b"node");
+        let mut node = node();
+        node.ingest(announce.raw.as_slice(), RxMeta::new(IFACE), 1000)
+            .unwrap();
+        let _rebroadcast = node.take_queued();
+        let request = |seed: u8| {
+            let mut request = link_request(announce.destination_hash, 0);
+            let last = request.len() - 1;
+            request.as_mut_slice()[last] = seed;
+            request
+        };
+        let id = |seed: u8| link_id_from_raw(request(seed).as_slice(), HeaderType::Header2);
+        for seed in 0..32u8 {
+            node.ingest(request(seed).as_slice(), RxMeta::new(9), 1100)
+                .unwrap();
+            node.links.mark_validated(&id(seed), 900_000, 1100);
+            let _ = node.take_queued();
+        }
+        fn relay(node: &mut SmallNode, raw: &[u8], now_ms: u64) -> IngestAction {
+            let action = node.ingest(raw, RxMeta::new(9), now_ms).unwrap();
+            let _ = node.take_queued();
+            action
+        }
+        let close = |seed| link_packet(id(seed), 0, PacketContext::LinkClose);
+        let traffic = |seed| link_packet(id(seed), 0, PacketContext::Keepalive);
+        let forwarded = IngestAction::ForwardedTransport;
+        let refused = IngestAction::Dropped;
+
+        assert_eq!(relay(&mut node, request(32).as_slice(), 1200), refused);
+        // Traffic after a close reopens the Link: a relay cannot tell a forged close.
+        assert_eq!(relay(&mut node, close(3).as_slice(), 1300), forwarded);
+        assert_eq!(relay(&mut node, traffic(3).as_slice(), 1400), forwarded);
+        assert_eq!(relay(&mut node, request(32).as_slice(), 1500), refused);
+
+        assert_eq!(relay(&mut node, close(7).as_slice(), 1600), forwarded);
+        assert_eq!(relay(&mut node, request(32).as_slice(), 1700), forwarded);
+        assert_eq!(relay(&mut node, request(33).as_slice(), 1800), refused);
+        assert!(!node.links.contains_live(&id(7), 1900));
+        for seed in (0..33u8).filter(|seed| *seed != 7) {
+            assert!(node.links.contains_live(&id(seed), 1900), "link {seed}");
+        }
     }
 
     #[test]

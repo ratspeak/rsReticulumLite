@@ -1012,6 +1012,8 @@ pub struct LinkEntry {
     pub requested_mode: u8,
     pub accepted_mtu_ceiling: u16,
     pub validated: bool,
+    /// An end closed the Link: it still routes, but a new Link may take its slot.
+    pub closed: bool,
     pub expires_ms: u64,
 }
 
@@ -1074,9 +1076,9 @@ impl<const N: usize> LinkTable<N> {
             })
     }
 
-    /// Replace a matching Link, use a free slot, or evict the earliest expiry.
-    /// Call [`Self::has_free_slot`] first when admitting a new Link must not evict
-    /// a live one. Zero capacity or generation exhaustion prevents insertion;
+    /// Replace a matching Link, use a free slot, take a closed Link's, or evict the
+    /// earliest expiry. Call [`Self::has_free_slot`] first when admitting a new Link must
+    /// not evict an open one. Zero capacity or generation exhaustion prevents insertion;
     /// this method does not validate handshake evidence or report insertion success.
     pub fn insert(&mut self, entry: LinkEntry, now_ms: u64) {
         self.expire(now_ms);
@@ -1088,7 +1090,11 @@ impl<const N: usize> LinkTable<N> {
             .iter()
             .position(|slot| slot.is_some_and(|old| old.link_id == entry.link_id))
             .or_else(|| self.entries.iter().position(Option::is_none))
-            .or_else(|| oldest_index(&self.entries, |entry| entry.expires_ms));
+            .or_else(|| {
+                oldest_index(&self.entries, |entry| {
+                    entry.expires_ms | (u64::from(!entry.closed) << 63)
+                })
+            });
         if let Some(idx) = replacement {
             self.entries[idx] = Some(entry);
             self.generations[idx] = generation;
@@ -1096,12 +1102,14 @@ impl<const N: usize> LinkTable<N> {
         }
     }
 
-    /// Expire old entries and report whether a slot is free.
-    /// Call this before inserting a new Link when live-entry eviction is forbidden.
+    /// Expire old entries and report whether a slot is free or held by a closed Link.
+    /// Call this before inserting a new Link when evicting an open one is forbidden.
     /// It does not reserve the slot or check whether the generation counter is exhausted.
     pub fn has_free_slot(&mut self, now_ms: u64) -> bool {
         self.expire(now_ms);
-        self.entries.iter().any(Option::is_none)
+        self.entries
+            .iter()
+            .any(|slot| slot.is_none_or(|entry| entry.closed))
     }
 
     pub fn get(&self, link_id: &Hash16, now_ms: u64) -> Option<&LinkEntry> {
@@ -1152,6 +1160,8 @@ impl<const N: usize> LinkTable<N> {
         }
     }
 
+    /// Extend a live Link that carried traffic. It is open, whatever a close said: a relay
+    /// cannot check one.
     pub fn touch(&mut self, link_id: &Hash16, expires_ms: u64, now_ms: u64) {
         self.expire(now_ms);
         if let Some(entry) = self
@@ -1161,6 +1171,19 @@ impl<const N: usize> LinkTable<N> {
             .find(|entry| &entry.link_id == link_id && now_ms < entry.expires_ms)
         {
             entry.expires_ms = expires_ms;
+            entry.closed = false;
+        }
+    }
+
+    /// Mark a live Link whose close packet was relayed.
+    pub fn mark_closed(&mut self, link_id: &Hash16, now_ms: u64) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .flatten()
+            .find(|entry| &entry.link_id == link_id && now_ms < entry.expires_ms)
+        {
+            entry.closed = true;
         }
     }
 
@@ -1894,6 +1917,7 @@ mod tests {
                 requested_mode: 1,
                 accepted_mtu_ceiling: 500,
                 validated: true,
+                closed: false,
                 expires_ms: 100,
             },
             0,
@@ -1910,6 +1934,7 @@ mod tests {
                 requested_mode: 1,
                 accepted_mtu_ceiling: 500,
                 validated: true,
+                closed: false,
                 expires_ms: 200,
             },
             0,
@@ -1926,6 +1951,7 @@ mod tests {
                 requested_mode: 1,
                 accepted_mtu_ceiling: 500,
                 validated: true,
+                closed: false,
                 expires_ms: 300,
             },
             0,
@@ -1987,6 +2013,7 @@ mod tests {
             requested_mode: 1,
             accepted_mtu_ceiling: 500,
             validated: false,
+            closed: false,
             expires_ms,
         }
     }
